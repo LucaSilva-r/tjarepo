@@ -22,8 +22,8 @@
     { key: 4, name: "Don debounce", help: "Minimum delay between center hits", max: 1000 },
     { key: 5, name: "Ka debounce", help: "Minimum delay between rim hits", max: 1000 },
     { key: 6, name: "Crosstalk suppression", help: "Reject nearby opposite-pad hits", max: 1000 },
-    { key: 7, name: "Per-sensor debounce", help: "Minimum delay on the same sensor", max: 1000 },
-    { key: 8, name: "Key hold", help: "Keyboard press duration", max: 1000 },
+    { key: 7, name: "Key hold", help: "Keyboard press duration", max: 1000 },
+    { key: 8, name: "Per-sensor debounce", help: "Minimum delay on the same sensor", max: 1000 },
     { key: 46, name: "Roll boost", help: "Extra hold time during drum rolls", max: 50 },
   ];
 
@@ -42,7 +42,7 @@
     return 2 + device.index;
   }
 
-  let selected = $state(0);
+  let selected = $state<number | null>(null);
   let draft = $state<Record<string, number>>({});
   let dirty = $state(false);
   let loading = $state(false);
@@ -55,7 +55,11 @@
      time and re-seeds its draft whenever the selection or the cabinet's
      reported values change. */
   const devices = $derived([...cabinet.itaiko].sort((a, b) => sideOrder(a) - sideOrder(b)));
-  const device = $derived(devices.find((entry) => entry.index === selected) ?? devices[0]);
+  const device = $derived(
+    selected === null
+      ? devices[0]
+      : (devices.find((entry) => entry.index === selected) ?? devices[0]),
+  );
 
   /* Zucchini keeps the last drum report so the cabinet list can render
      immediately, but the settings editor must start from the controller's
@@ -108,6 +112,7 @@
       await readItaikoSettings(token, cabinet.cabinet_id, device.index);
     } catch (reason) {
       error = reason instanceof Error ? reason.message : "Could not read ITAIKO settings";
+    } finally {
       loading = false;
     }
   }
@@ -118,8 +123,10 @@
     error = "";
     try {
       await saveItaikoSettings(token, cabinet.cabinet_id, device.index, draft);
+      dirty = false;
     } catch (reason) {
       error = reason instanceof Error ? reason.message : "Could not save ITAIKO settings";
+    } finally {
       saving = false;
     }
   }

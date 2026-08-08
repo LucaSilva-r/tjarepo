@@ -1187,12 +1187,16 @@ async def cabinet_itaiko_read(cabinet_id: str, index: int) -> dict[str, str]:
     if cabinets.load(cabinet_id) is None:
         raise HTTPException(status_code=404, detail="Cabinet not found")
     try:
-        sent = await control.hub.request_itaiko_read(cabinet_id, index)
+        result = await control.hub.request_itaiko_read(cabinet_id, index)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if not sent:
+    except control.ItaikoOperationTimedOut as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
+    except control.ItaikoOperationFailed as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    if result is None:
         raise HTTPException(status_code=409, detail="Cabinet is not connected")
-    return {"status": "requested"}
+    return {"status": "complete"}
 
 
 @ui_api.put(
@@ -1207,14 +1211,18 @@ async def cabinet_itaiko_settings(
     if cabinets.load(cabinet_id) is None:
         raise HTTPException(status_code=404, detail="Cabinet not found")
     try:
-        sent = await control.hub.request_itaiko_settings(
+        result = await control.hub.request_itaiko_settings(
             cabinet_id, index, itaiko_settings
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if not sent:
+    except control.ItaikoOperationTimedOut as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
+    except control.ItaikoOperationFailed as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    if result is None:
         raise HTTPException(status_code=409, detail="Cabinet is not connected")
-    return {"status": "saving"}
+    return {"status": "saved"}
 
 
 # Fixed webMAN command chains. The browser picks an action name, never a path:

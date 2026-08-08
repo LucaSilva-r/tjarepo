@@ -108,6 +108,7 @@ export const saveConfig = (token: string, cabinetId: string, config: Record<stri
 export const readItaikoSettings = (token: string, cabinetId: string, index: number) =>
   apiRequest<{ status: string }>(token, `/cabinets/${cabinetId}/itaiko/${index}/read`, {
     method: "POST",
+    signal: AbortSignal.timeout(100_000),
   });
 
 export const saveItaikoSettings = (
@@ -120,6 +121,7 @@ export const saveItaikoSettings = (
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ itaiko_settings: itaikoSettings }),
+    signal: AbortSignal.timeout(100_000),
   });
 
 export const deleteCabinet = (token: string, cabinetId: string) =>

@@ -9,8 +9,10 @@ button held.
 from __future__ import annotations
 
 import asyncio
-import json
 import hmac
+import json
+import secrets
+from dataclasses import dataclass
 from threading import Lock
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -43,6 +45,8 @@ MAX_MESSAGE_BYTES = 4096
 MAX_HEARTBEAT_BYTES = 256 * 1024
 # `P\n` package-state slices come out of a 64 KiB cabinet buffer.
 MAX_PACKAGE_BYTES = 96 * 1024
+MAX_HEARTBEAT_CHUNK_BYTES = 8 * 1024
+ITAIKO_OPERATION_TIMEOUT_SECONDS = 90.0
 ITAIKO_SETTING_LIMITS = {
     **{key: 4095 for key in range(0, 4)},
     **{key: 1000 for key in range(4, 9)},
@@ -57,6 +61,29 @@ ITAIKO_STATES = {"disconnected", "busy", "ready", "error"}
 ITAIKO_MAX_DEVICES = 2
 
 
+class ItaikoOperationFailed(RuntimeError):
+    pass
+
+
+class ItaikoOperationTimedOut(TimeoutError):
+    pass
+
+
+@dataclass
+class _ItaikoOperation:
+    operation_id: str
+    command: str
+    expected: dict[str, int]
+    future: asyncio.Future[dict[str, object]]
+
+
+@dataclass
+class _HeartbeatChunks:
+    stream: int
+    total: int
+    data: bytearray
+
+
 def _token_ok(candidate: str) -> bool:
     expected = settings.api_token
     return not expected or hmac.compare_digest(candidate, expected)
@@ -69,6 +96,9 @@ class ControlHub:
         self._operators: dict[str, WebSocket] = {}
         self._viewers: dict[str, set[WebSocket]] = {}
         self._itaiko: dict[str, dict[int, dict[str, object]]] = {}
+        self._itaiko_operations: dict[tuple[str, int], _ItaikoOperation] = {}
+        self._itaiko_operation_locks: dict[tuple[str, int], asyncio.Lock] = {}
+        self._heartbeat_chunks: dict[str, _HeartbeatChunks] = {}
 
     def status(self, cabinet_id: str) -> dict[str, bool]:
         with self._lock:
@@ -192,17 +222,78 @@ class ControlHub:
             raise ValueError("Invalid drum index")
         return device
 
-    async def request_itaiko_read(self, cabinet_id: str, index: object) -> bool:
+    def _itaiko_operation_lock(self, cabinet_id: str, device: int) -> asyncio.Lock:
+        key = (cabinet_id, device)
+        with self._lock:
+            return self._itaiko_operation_locks.setdefault(key, asyncio.Lock())
+
+    async def _request_itaiko_operation(
+        self,
+        cabinet_id: str,
+        device: int,
+        verb: str,
+        pairs: str = "",
+        expected: dict[str, int] | None = None,
+    ) -> dict[str, object] | None:
+        if self._get(self._cabinets, cabinet_id) is None:
+            return None
+
+        key = (cabinet_id, device)
+        async with self._itaiko_operation_lock(cabinet_id, device):
+            cabinet = self._get(self._cabinets, cabinet_id)
+            if cabinet is None:
+                return None
+
+            operation_id = secrets.token_hex(8)
+            suffix = f" {pairs}" if pairs else ""
+            command = f"I {verb} {device} {operation_id}{suffix}\n"
+            future: asyncio.Future[dict[str, object]] = (
+                asyncio.get_running_loop().create_future()
+            )
+            operation = _ItaikoOperation(
+                operation_id, command, expected or {}, future
+            )
+            with self._lock:
+                self._itaiko_operations[key] = operation
+
+            try:
+                try:
+                    await cabinet.send_text(command)
+                except (RuntimeError, WebSocketDisconnect, OSError):
+                    # Keep the operation alive. A reconnect sends the same
+                    # idempotent command again and the mod replays its result.
+                    self._remove(self._cabinets, cabinet_id, cabinet)
+                try:
+                    return await asyncio.wait_for(
+                        asyncio.shield(future),
+                        timeout=ITAIKO_OPERATION_TIMEOUT_SECONDS,
+                    )
+                except asyncio.TimeoutError as exc:
+                    raise ItaikoOperationTimedOut(
+                        "The cabinet did not finish the ITAIKO operation"
+                    ) from exc
+            finally:
+                with self._lock:
+                    if self._itaiko_operations.get(key) is operation:
+                        self._itaiko_operations.pop(key, None)
+
+    async def _resend_itaiko_operations(
+        self, cabinet_id: str, websocket: WebSocket
+    ) -> None:
+        with self._lock:
+            commands = [
+                operation.command
+                for (pending_cabinet, _), operation in self._itaiko_operations.items()
+                if pending_cabinet == cabinet_id and not operation.future.done()
+            ]
+        for command in commands:
+            await websocket.send_text(command)
+
+    async def request_itaiko_read(
+        self, cabinet_id: str, index: object
+    ) -> dict[str, object] | None:
         device = self.validate_itaiko_device(index)
-        cabinet = self._get(self._cabinets, cabinet_id)
-        if cabinet is None:
-            return False
-        try:
-            await cabinet.send_text(f"I GET {device}\n")
-            return True
-        except RuntimeError:
-            self._remove(self._cabinets, cabinet_id, cabinet)
-            return False
+        return await self._request_itaiko_operation(cabinet_id, device, "GET")
 
     @staticmethod
     def validate_itaiko_settings(settings_value: object) -> dict[int, int]:
@@ -236,19 +327,14 @@ class ControlHub:
 
     async def request_itaiko_settings(
         self, cabinet_id: str, index: object, settings_value: object
-    ) -> bool:
+    ) -> dict[str, object] | None:
         device = self.validate_itaiko_device(index)
         normalized = self.validate_itaiko_settings(settings_value)
-        cabinet = self._get(self._cabinets, cabinet_id)
-        if cabinet is None:
-            return False
         pairs = " ".join(f"{key}:{normalized[key]}" for key in sorted(normalized))
-        try:
-            await cabinet.send_text(f"I SET {device} {pairs}\n")
-            return True
-        except RuntimeError:
-            self._remove(self._cabinets, cabinet_id, cabinet)
-            return False
+        expected = {str(key): value for key, value in normalized.items()}
+        return await self._request_itaiko_operation(
+            cabinet_id, device, "SET", pairs, expected
+        )
 
     @staticmethod
     def _parse_itaiko_frame(frame: str) -> tuple[str, int, dict[str, object]]:
@@ -272,22 +358,35 @@ class ControlHub:
         # Which player the drum is wired to: identical drums are
         # indistinguishable over USB, so the firmware reports its USB mode.
         mode = fields.get("mode", "")
+        operation_id = fields.get("op", "")
         error = fields.get("error", "")
         if any(len(value) > 160 for value in (version, edition, mode, error)):
             raise ValueError("ITAIKO status field is too long")
+        if len(operation_id) > 32 or any(
+            not (char.isalnum() or char in "-_") for char in operation_id
+        ):
+            raise ValueError("Invalid ITAIKO operation id")
         raw_settings: dict[str, int] = {}
         settings_line = fields.get("settings", "")
         if settings_line:
-            pairs: dict[str, str] = {}
+            seen: set[int] = set()
             for token in settings_line.split():
                 if ":" not in token:
-                    raise ValueError("Malformed ITAIKO setting")
-                key, value = token.split(":", 1)
-                if key in pairs:
-                    raise ValueError("Duplicate ITAIKO setting")
-                pairs[key] = value
-            normalized = ControlHub.validate_itaiko_settings(pairs)
-            raw_settings = {str(key): value for key, value in normalized.items()}
+                    continue
+                raw_key, raw_value = token.split(":", 1)
+                if not raw_key.isdigit() or not raw_value.isdigit():
+                    continue
+                key = int(raw_key)
+                value = int(raw_value)
+                maximum = ITAIKO_SETTING_LIMITS.get(key)
+                # Inbound reports are observational. A value configured by a
+                # newer firmware or another tool must not take down the whole
+                # cabinet control channel; simply omit values this UI cannot
+                # safely write back.
+                if maximum is None or key in seen or value > maximum:
+                    continue
+                seen.add(key)
+                raw_settings[str(key)] = value
         return fields.get("id", ""), device, {
             "state": state,
             "version": version,
@@ -295,12 +394,70 @@ class ControlHub:
             "mode": mode,
             "settings": raw_settings,
             "error": error,
+            "operation_id": operation_id,
         }
+
+    def _complete_itaiko_operation(
+        self, cabinet_id: str, device: int, status: dict[str, object]
+    ) -> None:
+        operation_id = str(status.get("operation_id") or "")
+        if not operation_id:
+            return
+        key = (cabinet_id, device)
+        with self._lock:
+            operation = self._itaiko_operations.get(key)
+        if (
+            operation is None
+            or operation.operation_id != operation_id
+            or operation.future.done()
+        ):
+            return
+
+        state = str(status.get("state") or "")
+        if state == "busy":
+            return
+        if state == "ready":
+            reported = status.get("settings")
+            if not isinstance(reported, dict):
+                reported = {}
+            mismatches = [
+                key
+                for key, value in operation.expected.items()
+                if reported.get(key) != value
+            ]
+            if mismatches:
+                operation.future.set_exception(
+                    ItaikoOperationFailed(
+                        "The drum did not confirm the saved settings: "
+                        + ", ".join(mismatches)
+                    )
+                )
+            else:
+                operation.future.set_result(status)
+            return
+        message = str(status.get("error") or "")
+        if not message:
+            message = (
+                "The ITAIKO drum disconnected"
+                if state == "disconnected"
+                else "The ITAIKO operation failed"
+            )
+        operation.future.set_exception(ItaikoOperationFailed(message))
 
     def _set_itaiko(
         self, cabinet_id: str, index: int, value: dict[str, object]
-    ) -> None:
+    ) -> bool:
         with self._lock:
+            operation = self._itaiko_operations.get((cabinet_id, index))
+            reported_operation = str(value.get("operation_id") or "")
+            if (
+                operation is not None
+                and reported_operation
+                and reported_operation != operation.operation_id
+            ):
+                # A completion delayed by reconnect must not replace the
+                # visible busy state of the newer transaction.
+                return False
             drums = self._itaiko.setdefault(cabinet_id, {})
             # An unplugged drum leaves the panel rather than sitting there
             # greyed out: cabinets without ITAIKO hardware show nothing.
@@ -308,6 +465,59 @@ class ControlHub:
                 drums.pop(index, None)
             else:
                 drums[index] = value
+            return True
+
+    def _take_heartbeat_chunk(self, cabinet_id: str, frame: str) -> str | None:
+        header, separator, payload = frame.partition("\n\n")
+        if not separator:
+            raise ValueError("Malformed heartbeat chunk")
+        fields: dict[str, str] = {}
+        for line in header.splitlines():
+            if "=" not in line:
+                raise ValueError("Malformed heartbeat chunk")
+            key, value = line.split("=", 1)
+            if key in fields:
+                raise ValueError("Duplicate heartbeat chunk field")
+            fields[key] = value
+        if fields.get("id") != cabinet_id:
+            raise ValueError("Cabinet ID mismatch")
+        try:
+            stream = int(fields["stream"])
+            offset = int(fields["offset"])
+            total = int(fields["total"])
+        except (KeyError, ValueError) as exc:
+            raise ValueError("Malformed heartbeat chunk position") from exc
+        if fields.get("encoding") != "hex" or len(payload) % 2:
+            raise ValueError("Unsupported heartbeat chunk encoding")
+        try:
+            chunk = bytes.fromhex(payload)
+        except ValueError as exc:
+            raise ValueError("Malformed heartbeat chunk payload") from exc
+        if stream < 0 or offset < 0 or total <= 0 or total > MAX_HEARTBEAT_BYTES:
+            raise ValueError("Invalid heartbeat chunk bounds")
+        with self._lock:
+            assembly = self._heartbeat_chunks.get(cabinet_id)
+            if assembly is None or assembly.stream != stream:
+                if offset != 0:
+                    raise ValueError("Heartbeat chunk stream starts out of order")
+                assembly = _HeartbeatChunks(stream, total, bytearray())
+                self._heartbeat_chunks[cabinet_id] = assembly
+            if assembly.total != total or offset != len(assembly.data):
+                raise ValueError("Heartbeat chunks arrived out of order")
+            if len(assembly.data) + len(chunk) > total:
+                raise ValueError("Heartbeat chunk exceeds declared size")
+            assembly.data.extend(chunk)
+            if len(assembly.data) != total:
+                return None
+            self._heartbeat_chunks.pop(cabinet_id, None)
+            complete = bytes(assembly.data)
+        try:
+            message = complete.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("Heartbeat is not UTF-8") from exc
+        if not message.startswith("H\n"):
+            raise ValueError("Chunked message is not a heartbeat")
+        return message
 
     async def _operator_status(self, cabinet_id: str, online: bool) -> None:
         operator = self._get(self._operators, cabinet_id)
@@ -352,6 +562,7 @@ class ControlHub:
         await websocket.accept()
         await self._replace(self._cabinets, cabinet_id, websocket)
         await websocket.send_text("READY\n")
+        await self._resend_itaiko_operations(cabinet_id, websocket)
         await self._operator_status(cabinet_id, True)
         last_command = ""
         try:
@@ -360,23 +571,33 @@ class ControlHub:
                     message = await asyncio.wait_for(
                         websocket.receive_text(), timeout=0.25
                     )
+                    if self._get(self._cabinets, cabinet_id) is not websocket:
+                        break
                     # `H\n` is the full heartbeat (inventory + config); `P\n` is
                     # an advisory per-song package-state slice; `T\n` is compact
                     # operation telemetry. Same grammar, same handler, different
                     # size budgets, and only `H` may replace the inventory.
                     is_heartbeat = message.startswith("H\n")
+                    is_heartbeat_chunk = message.startswith("B\n")
                     is_packages = message.startswith("P\n")
                     is_itaiko = message.startswith("I\n")
                     limit = MAX_MESSAGE_BYTES
                     if is_heartbeat:
                         limit = MAX_HEARTBEAT_BYTES
+                    elif is_heartbeat_chunk:
+                        limit = MAX_HEARTBEAT_CHUNK_BYTES
                     elif is_packages:
                         limit = MAX_PACKAGE_BYTES
                     if len(message.encode("utf-8")) > limit:
+                        if is_itaiko:
+                            # Optional drum telemetry must not be able to tear
+                            # down remote control for the entire cabinet.
+                            continue
                         await websocket.close(code=1009, reason="Message too large")
                         break
                     if (
                         is_heartbeat
+                        or is_heartbeat_chunk
                         or is_packages
                         or is_itaiko
                         or message.startswith("T\n")
@@ -391,28 +612,55 @@ class ControlHub:
                             "",
                         )
                         if reported_id != cabinet_id:
+                            if is_itaiko:
+                                continue
                             await websocket.close(
                                 code=1008, reason="Cabinet ID mismatch"
                             )
                             break
-                        if is_itaiko:
+                        if is_heartbeat_chunk:
+                            try:
+                                complete = self._take_heartbeat_chunk(
+                                    cabinet_id, frame
+                                )
+                            except ValueError:
+                                await websocket.close(
+                                    code=1008, reason="Invalid heartbeat chunk"
+                                )
+                                break
+                            if complete is None:
+                                continue
+                            await asyncio.to_thread(
+                                cabinets.handle_frame, complete[2:], True
+                            )
+                        elif is_itaiko:
                             try:
                                 _, device, itaiko = self._parse_itaiko_frame(
                                     frame
                                 )
                             except ValueError:
-                                await websocket.close(
-                                    code=1008, reason="Invalid ITAIKO status"
-                                )
-                                break
-                            self._set_itaiko(cabinet_id, device, itaiko)
+                                # ITAIKO is an optional peripheral and its
+                                # firmware evolves independently. A bad drum
+                                # report must never tear down cabinet control.
+                                continue
+                            if not self._set_itaiko(cabinet_id, device, itaiko):
+                                continue
                         else:
+                            if is_heartbeat:
+                                with self._lock:
+                                    self._heartbeat_chunks.pop(cabinet_id, None)
                             # Persistent cabinet frames are parsed and written
                             # off-loop; live ITAIKO state stays in memory.
                             await asyncio.to_thread(
                                 cabinets.handle_frame, frame, is_heartbeat
                             )
                         await self._broadcast_status(cabinet_id)
+                        if is_itaiko:
+                            # Make the status visible to event subscribers
+                            # before the HTTP request is allowed to resolve.
+                            self._complete_itaiko_operation(
+                                cabinet_id, device, itaiko
+                            )
                 except asyncio.TimeoutError:
                     pass
 
@@ -428,11 +676,11 @@ class ControlHub:
             # here overwrote the new connection's online notice, leaving the
             # operator view stuck at "Cabinet offline" while frames flowed.
             if self._remove(self._cabinets, cabinet_id, websocket):
-                # Drums are live state, not cabinet records: an offline
-                # cabinet reports none, and the plugin re-announces what is
-                # plugged in when it reconnects.
+                # Keep last-known drum state through transport loss. USB did
+                # not disconnect merely because the WAN did, and READY makes
+                # the mod re-announce authoritative state after reconnect.
                 with self._lock:
-                    self._itaiko.pop(cabinet_id, None)
+                    self._heartbeat_chunks.pop(cabinet_id, None)
                 await self._operator_status(cabinet_id, False)
                 await self._broadcast_status(cabinet_id)
 

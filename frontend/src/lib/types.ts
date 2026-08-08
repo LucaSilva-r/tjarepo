@@ -84,6 +84,7 @@ export type ItaikoDevice = {
   mode: string;
   settings: Record<string, number>;
   error: string;
+  operation_id?: string;
 };
 
 /* Relayed from webMAN's own info page, so every field is best-effort: a

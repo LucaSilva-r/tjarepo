@@ -122,6 +122,30 @@ class ControlHeartbeatTests(unittest.TestCase):
         self.assertIn("[network]", cab["reported_cfg"])
         self.assertGreater(cab["last_seen"], 0)
 
+    def test_chunked_heartbeat_is_reassembled_atomically(self) -> None:
+        raw = HEARTBEAT.encode()
+        frames: list[str] = []
+        for offset in range(0, len(raw), 37):
+            chunk = raw[offset : offset + 37]
+            frames.append(
+                "B\n"
+                f"id={CABINET_ID}\nstream=7\noffset={offset}\n"
+                f"total={len(raw)}\nencoding=hex\n\n{chunk.hex()}"
+            )
+        socket = run(frames)
+        self.assertIsNone(socket.closed)
+        self.assertEqual(cabinets.load(CABINET_ID)["have"], ["tja_x1", "tja_x2"])
+
+    def test_out_of_order_heartbeat_chunk_is_rejected(self) -> None:
+        raw = HEARTBEAT.encode()
+        frame = (
+            "B\n"
+            f"id={CABINET_ID}\nstream=7\noffset=1\ntotal={len(raw)}\n"
+            f"encoding=hex\n\n{raw[:20].hex()}"
+        )
+        socket = run([frame])
+        self.assertEqual(socket.closed, (1008, "Invalid heartbeat chunk"))
+
     def test_telemetry_frame_does_not_clear_inventory(self) -> None:
         run([HEARTBEAT, TELEMETRY])
         cab = cabinets.load(CABINET_ID)
@@ -134,6 +158,35 @@ class ControlHeartbeatTests(unittest.TestCase):
         cab = cabinets.load(CABINET_ID)
         self.assertEqual(cab["have"], ["tja_x1", "tja_x2"])
         self.assertEqual(cab["package_states"]["tja_x1"]["state"], "installed")
+
+    def test_bad_optional_drum_frame_does_not_close_control(self) -> None:
+        malformed = f"I\nid={CABINET_ID}\ndev=0\nstate=unknown\n"
+        socket = run([HEARTBEAT, malformed, TELEMETRY])
+        self.assertIsNone(socket.closed)
+        self.assertEqual(cabinets.load(CABINET_ID)["operation_phase"], "downloading")
+
+    def test_untrusted_optional_drum_frames_do_not_close_control(self) -> None:
+        wrong_id = "I\nid=somewhere-else\ndev=0\nstate=ready\n"
+        oversized = (
+            f"I\nid={CABINET_ID}\ndev=0\nstate=ready\nsettings="
+            + "0:1 " * 1200
+            + "\n"
+        )
+        socket = run([HEARTBEAT, wrong_id, oversized, TELEMETRY])
+        self.assertIsNone(socket.closed)
+        self.assertEqual(cabinets.load(CABINET_ID)["operation_phase"], "downloading")
+
+    def test_transport_disconnect_keeps_last_known_drum(self) -> None:
+        drum = (
+            "I\n"
+            f"id={CABINET_ID}\ndev=0\nstate=ready\nmode=KEYBOARD_P1\n"
+            "settings=0:80\nerror=\n"
+        )
+        hub = ControlHub()
+        asyncio.run(hub.cabinet(StubSocket([HEARTBEAT, drum]), CABINET_ID))
+        decorated = hub.decorate(cabinets.load(CABINET_ID))
+        self.assertFalse(decorated["control_online"])
+        self.assertEqual(decorated["itaiko"][0]["mode"], "KEYBOARD_P1")
 
     def test_truncated_inventory_is_rejected(self) -> None:
         """A `have` list shorter than its own have_count must not be trusted."""
