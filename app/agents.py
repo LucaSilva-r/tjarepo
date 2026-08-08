@@ -6,8 +6,9 @@ a separate VSH plugin, which is therefore up whenever the console is.
 
 Current agents keep an authenticated WSS connection to this module. During a
 safe staged rollout, old configurations continue to long-poll the dedicated
-HTTP listener and TLS-enabled agents fall back to verified HTTPS polling if a
-WebSocket upgrade is unavailable. Commands are webMAN web-command paths,
+HTTP listener and TLS-enabled agents fall back to HTTPS polling with their
+configured certificate policy if a WebSocket upgrade is unavailable. Commands
+are webMAN web-command paths,
 executed on-console by webMAN's own handler. Agent-native verbs also report
 installed HDD games, configure autoboot, launch a selected directory through
 game_ext_plugin, and carry an explicitly enabled DEX debug stream.

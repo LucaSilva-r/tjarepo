@@ -139,11 +139,13 @@ updatable. It lives in VSH, so it is up whenever the console is; the Zucchini
 plugin cannot do this job, because it dies with the game and a PS3 game process
 has no route to its own console.
 
-With verified TLS enabled, the agent keeps an authenticated WebSocket open at
+With TLS enabled, the agent keeps an authenticated WebSocket open at
 `/api/agent/ws` and runs pushed commands through webMAN's own HTTP server on
-the console's loopback. Old configurations still use `/api/agent/poll`, and a
-TLS-enabled agent falls back to verified HTTPS polling if WebSocket setup
-fails. The browser only picks an action name; paths are a fixed table in
+the console's loopback. Certificate verification is a separate agent option
+and remains enabled by default for existing configurations. Old configurations
+still use `/api/agent/poll`, and a TLS-enabled agent falls back to HTTPS polling
+with the same verification policy if WebSocket setup fails. The browser only
+picks an action name; paths are a fixed table in
 `app/main.py` (`restart_game`, `exit_game`, `reboot`, plus one `pad_*` per
 controller button). There is no shutdown action on purpose: nothing here can
 power a console back on.
