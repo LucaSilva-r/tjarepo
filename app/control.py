@@ -55,6 +55,9 @@ ITAIKO_SETTING_LIMITS = {
     46: 50,
 }
 ITAIKO_STATES = {"disconnected", "busy", "ready", "error"}
+# The cabinet answers a log request from its control thread, between whatever
+# else that thread is doing. Generous, because the alternative is no log at all.
+LOG_REQUEST_TIMEOUT_SECONDS = 20.0
 # One drum per player. The cabinet numbers them in USB attach order and
 # addresses them by that index; a cabinet with no ITAIKO drum simply never
 # reports one, which is what hides the panel.
@@ -99,6 +102,7 @@ class ControlHub:
         self._itaiko_operations: dict[tuple[str, int], _ItaikoOperation] = {}
         self._itaiko_operation_locks: dict[tuple[str, int], asyncio.Lock] = {}
         self._heartbeat_chunks: dict[str, _HeartbeatChunks] = {}
+        self._log_waiters: dict[str, list[asyncio.Future[str]]] = {}
 
     def status(self, cabinet_id: str) -> dict[str, bool]:
         with self._lock:
@@ -176,6 +180,47 @@ class ControlHub:
         except RuntimeError:
             self._remove(self._cabinets, cabinet_id, cabinet)
             return False
+
+    async def request_log(self, cabinet_id: str) -> str | None:
+        """Fetch the plugin's dbg_print ring from a cabinet.
+
+        Cabinets on wifi cannot be reached with ProDG — the PS3 debug port is
+        Ethernet-only — so this is the only way to see what the plugin did.
+        The reply is the tail of the ring, which is where a failure is.
+        """
+        cabinet = self._get(self._cabinets, cabinet_id)
+        if cabinet is None:
+            return None
+        future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        with self._lock:
+            self._log_waiters.setdefault(cabinet_id, []).append(future)
+        try:
+            try:
+                await cabinet.send_text("LOG\n")
+            except (RuntimeError, WebSocketDisconnect, OSError):
+                self._remove(self._cabinets, cabinet_id, cabinet)
+                return None
+            try:
+                return await asyncio.wait_for(
+                    asyncio.shield(future), timeout=LOG_REQUEST_TIMEOUT_SECONDS
+                )
+            except asyncio.TimeoutError:
+                return None
+        finally:
+            with self._lock:
+                waiters = self._log_waiters.get(cabinet_id)
+                if waiters is not None:
+                    if future in waiters:
+                        waiters.remove(future)
+                    if not waiters:
+                        self._log_waiters.pop(cabinet_id, None)
+
+    def _deliver_log(self, cabinet_id: str, payload: str) -> None:
+        with self._lock:
+            waiters = list(self._log_waiters.get(cabinet_id, ()))
+        for future in waiters:
+            if not future.done():
+                future.set_result(payload)
 
     async def request_exit(self, cabinet_id: str) -> bool:
         """Ask a cabinet to close the game.
@@ -581,6 +626,7 @@ class ControlHub:
                     is_heartbeat_chunk = message.startswith("B\n")
                     is_packages = message.startswith("P\n")
                     is_itaiko = message.startswith("I\n")
+                    is_log = message.startswith("L\n")
                     limit = MAX_MESSAGE_BYTES
                     if is_heartbeat:
                         limit = MAX_HEARTBEAT_BYTES
@@ -600,6 +646,7 @@ class ControlHub:
                         or is_heartbeat_chunk
                         or is_packages
                         or is_itaiko
+                        or is_log
                         or message.startswith("T\n")
                     ):
                         frame = message[2:]
@@ -645,6 +692,13 @@ class ControlHub:
                                 continue
                             if not self._set_itaiko(cabinet_id, device, itaiko):
                                 continue
+                        elif is_log:
+                            # Diagnostic only: hand it to whoever asked and go
+                            # straight back to receiving. Nothing persists it,
+                            # so a log frame can never disturb cabinet state.
+                            _, _, payload = frame.partition("\n\n")
+                            self._deliver_log(cabinet_id, payload)
+                            continue
                         else:
                             if is_heartbeat:
                                 with self._lock:

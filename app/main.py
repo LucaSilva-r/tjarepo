@@ -1180,6 +1180,26 @@ async def cabinet_exit(cabinet_id: str) -> dict[str, str]:
 
 
 @ui_api.post(
+    "/cabinets/{cabinet_id}/log",
+    dependencies=[Depends(auth.require_management)],
+)
+async def cabinet_log(cabinet_id: str) -> dict[str, str]:
+    """Return the plugin's in-memory log tail.
+
+    Cabinets on wifi have no ProDG (the PS3 debug port is Ethernet-only), so
+    this is the only way to read what the plugin did on a remote cabinet.
+    """
+    if cabinets.load(cabinet_id) is None:
+        raise HTTPException(status_code=404, detail="Cabinet not found")
+    log = await control.hub.request_log(cabinet_id)
+    if log is None:
+        raise HTTPException(
+            status_code=409, detail="Cabinet did not return a log"
+        )
+    return {"log": log}
+
+
+@ui_api.post(
     "/cabinets/{cabinet_id}/itaiko/{index}/read",
     dependencies=[Depends(auth.require_management)],
 )
