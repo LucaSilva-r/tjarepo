@@ -43,13 +43,13 @@
   }
 
   let selected = $state<number | null>(null);
-  let draft = $state<Record<string, number>>({});
-  let dirty = $state(false);
-  let loading = $state(false);
-  let saving = $state(false);
-  let error = $state("");
-  let lastSnapshot = "";
-  let lastAutomaticallyReadDevice: number | null = null;
+  let drafts = $state<Record<number, Record<string, number>>>({});
+  let baselines = $state<Record<number, Record<string, number>>>({});
+  let snapshots = $state<Record<number, string>>({});
+  let loading = $state<Record<number, boolean>>({});
+  let saving = $state<Record<number, boolean>>({});
+  let errors = $state<Record<number, string>>({});
+  let automaticallyRead = new Set<number>();
 
   /* Each drum is configured on its own, so the panel edits exactly one at a
      time and re-seeds its draft whenever the selection or the cabinet's
@@ -61,78 +61,128 @@
       : (devices.find((entry) => entry.index === selected) ?? devices[0]),
   );
 
-  /* Zucchini keeps the last drum report so the cabinet list can render
-     immediately, but the settings editor must start from the controller's
-     current values. Read once when the panel opens, again when another drum
-     is selected, and again after a cabinet reconnect. */
+  const draft = $derived(device ? (drafts[device.index] ?? {}) : {});
+  const baseline = $derived(device ? (baselines[device.index] ?? {}) : {});
+  const dirtySettings = $derived(
+    Object.fromEntries(
+      Object.entries(draft).filter(([key, value]) => baseline[key] !== value),
+    ),
+  );
+  const dirty = $derived(Object.keys(dirtySettings).length > 0);
+
+  /* Read every attached drum once as soon as this panel opens. Both requests
+     are started together and remain independent all the way to their USB
+     endpoints. Going offline resets the guard so a reconnect gets a fresh
+     pair of snapshots. */
   $effect(() => {
-    const index = device?.index;
-    if (!cabinet.control_online || index === undefined) {
-      lastAutomaticallyReadDevice = null;
+    if (!cabinet.control_online) {
+      automaticallyRead = new Set<number>();
       return;
     }
-    if (lastAutomaticallyReadDevice === index) return;
-    lastAutomaticallyReadDevice = index;
-    void refresh();
+    const attached = new Set(devices.map((entry) => entry.index));
+    for (const index of automaticallyRead) {
+      if (!attached.has(index)) automaticallyRead.delete(index);
+    }
+    const unread = devices.filter((entry) => !automaticallyRead.has(entry.index));
+    if (!unread.length) return;
+    for (const entry of unread) automaticallyRead.add(entry.index);
+    void Promise.all(unread.map((entry) => refreshDevice(entry.index)));
   });
 
+  /* Adopt complete controller snapshots, but never overwrite unsaved edits.
+     Each drum owns a separate draft and baseline. */
   $effect(() => {
-    if (!device) {
-      draft = {};
-      lastSnapshot = "";
-      return;
-    }
-    const snapshot = `${device.index}:${JSON.stringify(device.settings)}`;
-    if (snapshot !== lastSnapshot && Object.keys(device.settings).length) {
-      draft = { ...device.settings };
-      lastSnapshot = snapshot;
-      dirty = false;
-    }
-    if (device.state === "ready" || device.state === "error" || device.state === "disconnected") {
-      loading = false;
-      saving = false;
+    for (const entry of devices) {
+      if (!Object.keys(entry.settings).length) continue;
+      const snapshot = JSON.stringify(entry.settings);
+      if (snapshots[entry.index] === snapshot) continue;
+      const previousDraft = drafts[entry.index] ?? {};
+      const previousBaseline = baselines[entry.index] ?? {};
+      const hasEdits = Object.entries(previousDraft).some(
+        ([key, value]) => previousBaseline[key] !== value,
+      );
+      baselines = { ...baselines, [entry.index]: { ...entry.settings } };
+      snapshots = { ...snapshots, [entry.index]: snapshot };
+      if (!hasEdits)
+        drafts = { ...drafts, [entry.index]: { ...entry.settings } };
     }
   });
 
   function setValue(key: number, value: number, maximum: number) {
     if (!Number.isFinite(value)) return;
-    draft = { ...draft, [String(key)]: Math.max(0, Math.min(maximum, Math.round(value))) };
-    dirty = true;
+    if (!device) return;
+    drafts = {
+      ...drafts,
+      [device.index]: {
+        ...draft,
+        [String(key)]: Math.max(0, Math.min(maximum, Math.round(value))),
+      },
+    };
   }
 
   function inputValue(key: number, maximum: number, event: Event) {
     setValue(key, (event.currentTarget as HTMLInputElement).valueAsNumber, maximum);
   }
 
-  async function refresh() {
-    if (!device) return;
-    loading = true;
-    error = "";
+  function adopt(index: number, remote: ItaikoDevice) {
+    const settings = { ...remote.settings };
+    baselines = { ...baselines, [index]: settings };
+    drafts = { ...drafts, [index]: { ...settings } };
+    snapshots = { ...snapshots, [index]: JSON.stringify(settings) };
+  }
+
+  async function refreshDevice(index: number) {
+    loading = { ...loading, [index]: true };
+    errors = { ...errors, [index]: "" };
     try {
-      await readItaikoSettings(token, cabinet.cabinet_id, device.index);
+      const result = await readItaikoSettings(token, cabinet.cabinet_id, index);
+      adopt(index, result.device);
     } catch (reason) {
-      error = reason instanceof Error ? reason.message : "Could not read ITAIKO settings";
+      errors = {
+        ...errors,
+        [index]: reason instanceof Error ? reason.message : "Could not read ITAIKO settings",
+      };
     } finally {
-      loading = false;
+      loading = { ...loading, [index]: false };
     }
   }
 
+  async function refreshAll() {
+    await Promise.all(devices.map((entry) => refreshDevice(entry.index)));
+  }
+
   async function save() {
-    if (!device) return;
-    saving = true;
-    error = "";
+    if (!device || !dirty) return;
+    const index = device.index;
+    saving = { ...saving, [index]: true };
+    errors = { ...errors, [index]: "" };
     try {
-      await saveItaikoSettings(token, cabinet.cabinet_id, device.index, draft);
-      dirty = false;
+      const result = await saveItaikoSettings(
+        token,
+        cabinet.cabinet_id,
+        index,
+        dirtySettings,
+      );
+      adopt(index, result.device);
     } catch (reason) {
-      error = reason instanceof Error ? reason.message : "Could not save ITAIKO settings";
+      errors = {
+        ...errors,
+        [index]: reason instanceof Error ? reason.message : "Could not save ITAIKO settings",
+      };
     } finally {
-      saving = false;
+      saving = { ...saving, [index]: false };
     }
   }
 
   const usable = $derived(cabinet.control_online && Object.keys(draft).length > 0);
-  const busy = $derived(device?.state === "busy" || loading || saving);
+  const busy = $derived(
+    !!device &&
+      (device.settings_state === "reading" ||
+        device.settings_state === "saving" ||
+        !!loading[device.index] ||
+        !!saving[device.index]),
+  );
+  const error = $derived(device ? (errors[device.index] ?? "") : "");
 </script>
 
 <div class="grid gap-5">
@@ -141,10 +191,10 @@
       <div class="flex flex-wrap items-center gap-2">
         <h3 class="text-sm font-semibold">{device ? sideLabel(device) : "ITAIKO drum"} settings</h3>
         <Badge
-          variant={device?.state === "ready" ? "default" : "outline"}
-          class={device?.state === "ready" ? "bg-emerald-600 hover:bg-emerald-600" : ""}
+          variant={device?.input_state === "ready" ? "default" : "outline"}
+          class={device?.input_state === "ready" ? "bg-emerald-600 hover:bg-emerald-600" : ""}
         >
-          {device?.state === "ready" ? "Connected" : (device?.state ?? "disconnected")}
+          {device?.input_state === "ready" ? "Connected" : (device?.input_state ?? "disconnected")}
         </Badge>
         {#if device?.edition}<Badge variant="outline">{device.edition} {device.version}</Badge>{/if}
       </div>
@@ -162,15 +212,15 @@
         </div>
       {/if}
       <p class="mt-1 text-xs text-muted-foreground">
-        Changes are applied immediately and saved in the controller. Only sensitivities and timings are exposed here.
+        Reads and saves use the controller's settings channel without pausing drum input. Only changed values are written.
       </p>
     </div>
     <div class="flex gap-2">
-      <Button variant="outline" size="sm" disabled={!cabinet.control_online || busy} onclick={refresh}>
-        <RefreshCwIcon class={loading ? "animate-spin" : ""} /> Refresh
+      <Button variant="outline" size="sm" disabled={!cabinet.control_online} onclick={refreshAll}>
+        <RefreshCwIcon class={Object.values(loading).some(Boolean) ? "animate-spin" : ""} /> Refresh both
       </Button>
       <Button size="sm" disabled={!usable || !dirty || busy} onclick={save}>
-        {#if saving}<LoaderCircleIcon class="animate-spin" />{:else}<SaveIcon />{/if}
+        {#if device && saving[device.index]}<LoaderCircleIcon class="animate-spin" />{:else}<SaveIcon />{/if}
         Save to drum
       </Button>
     </div>

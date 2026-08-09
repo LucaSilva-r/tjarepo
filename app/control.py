@@ -46,7 +46,7 @@ MAX_HEARTBEAT_BYTES = 256 * 1024
 # `P\n` package-state slices come out of a 64 KiB cabinet buffer.
 MAX_PACKAGE_BYTES = 96 * 1024
 MAX_HEARTBEAT_CHUNK_BYTES = 8 * 1024
-ITAIKO_OPERATION_TIMEOUT_SECONDS = 90.0
+ITAIKO_OPERATION_TIMEOUT_SECONDS = 10.0
 ITAIKO_SETTING_LIMITS = {
     **{key: 4095 for key in range(0, 4)},
     **{key: 1000 for key in range(4, 9)},
@@ -54,7 +54,8 @@ ITAIKO_SETTING_LIMITS = {
     **{key: 4095 for key in range(10, 18)},
     46: 50,
 }
-ITAIKO_STATES = {"disconnected", "busy", "ready", "error"}
+ITAIKO_INPUT_STATES = {"disconnected", "starting", "ready", "error"}
+ITAIKO_SETTINGS_STATES = {"unavailable", "idle", "reading", "saving", "error"}
 # The cabinet answers a log request from its control thread, between whatever
 # else that thread is doing. Generous, because the alternative is no log at all.
 LOG_REQUEST_TIMEOUT_SECONDS = 20.0
@@ -291,7 +292,7 @@ class ControlHub:
 
             operation_id = secrets.token_hex(8)
             suffix = f" {pairs}" if pairs else ""
-            command = f"I {verb} {device} {operation_id}{suffix}\n"
+            command = f"I2 {verb} {operation_id} {device}{suffix}\n"
             future: asyncio.Future[dict[str, object]] = (
                 asyncio.get_running_loop().create_future()
             )
@@ -338,7 +339,7 @@ class ControlHub:
         self, cabinet_id: str, index: object
     ) -> dict[str, object] | None:
         device = self.validate_itaiko_device(index)
-        return await self._request_itaiko_operation(cabinet_id, device, "GET")
+        return await self._request_itaiko_operation(cabinet_id, device, "READ")
 
     @staticmethod
     def validate_itaiko_settings(settings_value: object) -> dict[int, int]:
@@ -378,7 +379,7 @@ class ControlHub:
         pairs = " ".join(f"{key}:{normalized[key]}" for key in sorted(normalized))
         expected = {str(key): value for key, value in normalized.items()}
         return await self._request_itaiko_operation(
-            cabinet_id, device, "SET", pairs, expected
+            cabinet_id, device, "WRITE", pairs, expected
         )
 
     @staticmethod
@@ -391,19 +392,20 @@ class ControlHub:
             if key in fields:
                 raise ValueError("Duplicate ITAIKO status field")
             fields[key] = value.strip()
-        state = fields.get("state", "")
-        if state not in ITAIKO_STATES:
-            raise ValueError("Invalid ITAIKO state")
-        # A plugin that predates per-drum addressing reports a single drum
-        # and no `dev` line; treat it as drum 0 rather than dropping the
-        # cabinet's socket over a missing field.
-        device = ControlHub.validate_itaiko_device(fields.get("dev", "0"))
+        input_state = fields.get("input", "")
+        settings_state = fields.get("settings_state", "")
+        if input_state not in ITAIKO_INPUT_STATES:
+            raise ValueError("Invalid ITAIKO input state")
+        if settings_state not in ITAIKO_SETTINGS_STATES:
+            raise ValueError("Invalid ITAIKO settings state")
+        device = ControlHub.validate_itaiko_device(fields.get("dev"))
         version = fields.get("version", "")
         edition = fields.get("edition", "")
         # Which player the drum is wired to: identical drums are
         # indistinguishable over USB, so the firmware reports its USB mode.
         mode = fields.get("mode", "")
-        operation_id = fields.get("op", "")
+        operation_id = fields.get("request", "")
+        code = fields.get("code", "")
         error = fields.get("error", "")
         if any(len(value) > 160 for value in (version, edition, mode, error)):
             raise ValueError("ITAIKO status field is too long")
@@ -411,8 +413,12 @@ class ControlHub:
             not (char.isalnum() or char in "-_") for char in operation_id
         ):
             raise ValueError("Invalid ITAIKO operation id")
+        if len(code) > 32 or any(
+            not (char.isalnum() or char == "_") for char in code
+        ):
+            raise ValueError("Invalid ITAIKO result code")
         raw_settings: dict[str, int] = {}
-        settings_line = fields.get("settings", "")
+        settings_line = fields.get("values", "")
         if settings_line:
             seen: set[int] = set()
             for token in settings_line.split():
@@ -433,13 +439,15 @@ class ControlHub:
                 seen.add(key)
                 raw_settings[str(key)] = value
         return fields.get("id", ""), device, {
-            "state": state,
+            "input_state": input_state,
+            "settings_state": settings_state,
             "version": version,
             "edition": edition,
             "mode": mode,
             "settings": raw_settings,
             "error": error,
             "operation_id": operation_id,
+            "code": code,
         }
 
     def _complete_itaiko_operation(
@@ -458,10 +466,10 @@ class ControlHub:
         ):
             return
 
-        state = str(status.get("state") or "")
-        if state == "busy":
+        code = str(status.get("code") or "")
+        if code in {"accepted", "attached", "snapshot", "usb_ready", "input_ready"}:
             return
-        if state == "ready":
+        if code == "ok":
             reported = status.get("settings")
             if not isinstance(reported, dict):
                 reported = {}
@@ -482,11 +490,7 @@ class ControlHub:
             return
         message = str(status.get("error") or "")
         if not message:
-            message = (
-                "The ITAIKO drum disconnected"
-                if state == "disconnected"
-                else "The ITAIKO operation failed"
-            )
+            message = "The ITAIKO settings operation failed"
         operation.future.set_exception(ItaikoOperationFailed(message))
 
     def _set_itaiko(
@@ -506,7 +510,7 @@ class ControlHub:
             drums = self._itaiko.setdefault(cabinet_id, {})
             # An unplugged drum leaves the panel rather than sitting there
             # greyed out: cabinets without ITAIKO hardware show nothing.
-            if value["state"] == "disconnected":
+            if value["input_state"] == "disconnected":
                 drums.pop(index, None)
             else:
                 drums[index] = value
@@ -625,7 +629,7 @@ class ControlHub:
                     is_heartbeat = message.startswith("H\n")
                     is_heartbeat_chunk = message.startswith("B\n")
                     is_packages = message.startswith("P\n")
-                    is_itaiko = message.startswith("I\n")
+                    is_itaiko = message.startswith("I2\n")
                     is_log = message.startswith("L\n")
                     limit = MAX_MESSAGE_BYTES
                     if is_heartbeat:
@@ -649,7 +653,7 @@ class ControlHub:
                         or is_log
                         or message.startswith("T\n")
                     ):
-                        frame = message[2:]
+                        frame = message[3:] if is_itaiko else message[2:]
                         reported_id = next(
                             (
                                 line[3:].strip()

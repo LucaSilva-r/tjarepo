@@ -76,7 +76,8 @@ export type Cabinet = {
    Empty on cabinets without ITAIKO hardware, which is what hides the panel. */
 export type ItaikoDevice = {
   index: number;
-  state: "disconnected" | "busy" | "ready" | "error";
+  input_state: "disconnected" | "starting" | "ready" | "error";
+  settings_state: "unavailable" | "idle" | "reading" | "saving" | "error";
   version: string;
   edition: string;
   /* Firmware USB mode token, e.g. KEYBOARD_P1 — which player this drum drives.
@@ -84,6 +85,7 @@ export type ItaikoDevice = {
   mode: string;
   settings: Record<string, number>;
   error: string;
+  code?: string;
   operation_id?: string;
 };
 

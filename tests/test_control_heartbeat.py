@@ -160,15 +160,15 @@ class ControlHeartbeatTests(unittest.TestCase):
         self.assertEqual(cab["package_states"]["tja_x1"]["state"], "installed")
 
     def test_bad_optional_drum_frame_does_not_close_control(self) -> None:
-        malformed = f"I\nid={CABINET_ID}\ndev=0\nstate=unknown\n"
+        malformed = f"I2\nid={CABINET_ID}\ndev=0\ninput=unknown\n"
         socket = run([HEARTBEAT, malformed, TELEMETRY])
         self.assertIsNone(socket.closed)
         self.assertEqual(cabinets.load(CABINET_ID)["operation_phase"], "downloading")
 
     def test_untrusted_optional_drum_frames_do_not_close_control(self) -> None:
-        wrong_id = "I\nid=somewhere-else\ndev=0\nstate=ready\n"
+        wrong_id = "I2\nid=somewhere-else\ndev=0\ninput=ready\n"
         oversized = (
-            f"I\nid={CABINET_ID}\ndev=0\nstate=ready\nsettings="
+            f"I2\nid={CABINET_ID}\ndev=0\ninput=ready\nvalues="
             + "0:1 " * 1200
             + "\n"
         )
@@ -178,9 +178,10 @@ class ControlHeartbeatTests(unittest.TestCase):
 
     def test_transport_disconnect_keeps_last_known_drum(self) -> None:
         drum = (
-            "I\n"
-            f"id={CABINET_ID}\ndev=0\nstate=ready\nmode=KEYBOARD_P1\n"
-            "settings=0:80\nerror=\n"
+            "I2\n"
+            f"id={CABINET_ID}\ndev=0\nrequest=\ninput=ready\n"
+            "settings_state=idle\nversion=1.17.0\nedition=iTAIKO\n"
+            "mode=KEYBOARD_P1\nvalues=0:80\ncode=snapshot\nerror=\n"
         )
         hub = ControlHub()
         asyncio.run(hub.cabinet(StubSocket([HEARTBEAT, drum]), CABINET_ID))

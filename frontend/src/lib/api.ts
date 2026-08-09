@@ -1,4 +1,4 @@
-import type { Cabinet, Library, ManagedLibrary, Song, ZucchiniUpdate } from "$lib/types.js";
+import type { Cabinet, ItaikoDevice, Library, ManagedLibrary, Song, ZucchiniUpdate } from "$lib/types.js";
 
 const API = "/api/ui";
 
@@ -106,9 +106,9 @@ export const saveConfig = (token: string, cabinetId: string, config: Record<stri
   });
 
 export const readItaikoSettings = (token: string, cabinetId: string, index: number) =>
-  apiRequest<{ status: string }>(token, `/cabinets/${cabinetId}/itaiko/${index}/read`, {
+  apiRequest<{ status: string; device: ItaikoDevice }>(token, `/cabinets/${cabinetId}/itaiko/${index}/read`, {
     method: "POST",
-    signal: AbortSignal.timeout(100_000),
+    signal: AbortSignal.timeout(15_000),
   });
 
 export const saveItaikoSettings = (
@@ -117,11 +117,11 @@ export const saveItaikoSettings = (
   index: number,
   itaikoSettings: Record<string, number>,
 ) =>
-  apiRequest<{ status: string }>(token, `/cabinets/${cabinetId}/itaiko/${index}/settings`, {
+  apiRequest<{ status: string; device: ItaikoDevice }>(token, `/cabinets/${cabinetId}/itaiko/${index}/settings`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ itaiko_settings: itaikoSettings }),
-    signal: AbortSignal.timeout(100_000),
+    signal: AbortSignal.timeout(15_000),
   });
 
 export const deleteCabinet = (token: string, cabinetId: string) =>

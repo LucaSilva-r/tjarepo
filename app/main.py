@@ -1203,7 +1203,7 @@ async def cabinet_log(cabinet_id: str) -> dict[str, str]:
     "/cabinets/{cabinet_id}/itaiko/{index}/read",
     dependencies=[Depends(auth.require_management)],
 )
-async def cabinet_itaiko_read(cabinet_id: str, index: int) -> dict[str, str]:
+async def cabinet_itaiko_read(cabinet_id: str, index: int) -> dict[str, object]:
     if cabinets.load(cabinet_id) is None:
         raise HTTPException(status_code=404, detail="Cabinet not found")
     try:
@@ -1213,10 +1213,10 @@ async def cabinet_itaiko_read(cabinet_id: str, index: int) -> dict[str, str]:
     except control.ItaikoOperationTimedOut as exc:
         raise HTTPException(status_code=504, detail=str(exc)) from exc
     except control.ItaikoOperationFailed as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     if result is None:
         raise HTTPException(status_code=409, detail="Cabinet is not connected")
-    return {"status": "complete"}
+    return {"status": "complete", "device": {"index": index, **result}}
 
 
 @ui_api.put(
@@ -1227,7 +1227,7 @@ async def cabinet_itaiko_settings(
     cabinet_id: str,
     index: int,
     itaiko_settings: dict[str, object] = Body(embed=True),
-) -> dict[str, str]:
+) -> dict[str, object]:
     if cabinets.load(cabinet_id) is None:
         raise HTTPException(status_code=404, detail="Cabinet not found")
     try:
@@ -1239,10 +1239,10 @@ async def cabinet_itaiko_settings(
     except control.ItaikoOperationTimedOut as exc:
         raise HTTPException(status_code=504, detail=str(exc)) from exc
     except control.ItaikoOperationFailed as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     if result is None:
         raise HTTPException(status_code=409, detail="Cabinet is not connected")
-    return {"status": "saved"}
+    return {"status": "saved", "device": {"index": index, **result}}
 
 
 # Fixed webMAN command chains. The browser picks an action name, never a path:
