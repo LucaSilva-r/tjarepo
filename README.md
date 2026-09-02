@@ -127,129 +127,20 @@ saw). `M\n` carries:
   itself: the **Close game** button on the Control tab does it on request,
   behind a confirmation, once an operator is watching. The game exits to XMB,
   where the drum still works as a controller, so the same remote controls
-  relaunch it — and the relaunch is what applies the new build. On a console
-  running webMAN MOD, **Restart game** does that round trip unattended (below).
+  relaunch it — and the relaunch is what applies the new build.
 
-### Console commands (webMAN agent)
+### Screenshots
 
-Commands that must outlive the game — reboot, exit to XMB, relaunch the title —
-are webMAN MOD web commands, delivered by a standalone ~127 KB VSH plugin
-([zucchini-webman-agent]) — not a webMAN fork, so webMAN stays stock and
-updatable. It lives in VSH, so it is up whenever the console is; the Zucchini
-plugin cannot do this job, because it dies with the game and a PS3 game process
-has no route to its own console.
+The Control tab's **Screenshot** button asks the plugin to capture the running
+game and upload it over the cabinet's own TLS socket. The plugin dies with the
+game, so a capture needs a title actually running; the last capture stays
+available afterwards.
 
-With TLS enabled, the agent keeps an authenticated WebSocket open at
-`/api/agent/ws` and runs pushed commands through webMAN's own HTTP server on
-the console's loopback. Certificate verification is a separate agent option
-and remains enabled by default for existing configurations. Old configurations
-still use `/api/agent/poll`, and a TLS-enabled agent falls back to HTTPS polling
-with the same verification policy if WebSocket setup fails. The browser only
-picks an action name; paths are a fixed table in
-`app/main.py` (`restart_game`, `exit_game`, `reboot`, plus one `pad_*` per
-controller button). There is no shutdown action on purpose: nothing here can
-power a console back on.
-`restart_game` is the unattended plugin-update round trip:
-`/xmb.ps3$exit;/wait.ps3?xmb;/wait.ps3?5;/pad.ps3?cross`.
-
-The **Console** tab also carries a virtual controller — d-pad, face buttons,
-shoulders, sticks-as-buttons, Select/Start/PS — and a screenshot button beside
-it, so an operator can see what is on screen while navigating. Each press is
-one `/pad.ps3?<button>` request: webMAN registers a debug (LDD) controller and
-inserts a single 70 ms press, with the insert-into-game filter on, so it steers
-the XMB and a running title alike. This is what drives a console whose drum is
-attached to a game that is not running. **Disconnect pad** unregisters the fake
-controller if the extra port ever bothers the real drum.
-
-Every webMAN edition but `[lite]` builds `VIRTUAL_PAD`. webMAN matches button
-names out of the query by substring, so the names in `PAD_BUTTONS` must never
-contain one another — a test enforces that, because a collision would silently
-press two buttons.
-
-The dashboard's **Games** tab is populated by the same VSH agent. It reports
-only direct installed applications below `/dev_hdd0/game`, using each
-`PARAM.SFO` for its title and `ICON0.PNG` for its thumbnail. An operator can
-choose a one-shot-per-boot autoboot directory and delay, refresh the inventory,
-or switch versions immediately. A switch is delivered as one ordered batch:
-webMAN exits the current title and begins the XMB transition, then the agent
-waits for XMB's loader and selects the requested directory through Sony's stock
-`game_ext_plugin` launch pipeline. This remains unambiguous when multiple Taiko
-revisions share `SCEEXE001`.
-
-The **Files** tab is a file manager over the same channel. It lists any
-directory on the console and downloads any file out of it — both hold the
-operator's request open until the cabinet answers over WSS or the fallback
-poll. It can replace five fixed files: the Taiko plugin
-(`plugins/taiko/zucchini.sprx`), its config (`plugins/taiko/taiko_config.cfg`),
-the VSH agent itself (`plugins/zucchini_agent.sprx`), the agent's config
-(`plugins/zucchini_agent.cfg`), and a firmware update staged at
-`/dev_hdd0/updater/01/PS3UPDAT.PUP`.
-
-The connector never sends a destination path — only one of those five kinds
-(`agents.PUSH_KINDS`), with the paths living in the agent's own table. The
-agent config holds the connector address and authentication token, so the UI
-warns that a bad push can sever the remote-management link and require local
-recovery. This target requires an agent build that accepts `put agent_config`;
-older agents must be upgraded and rebooted first. Both sides check the `SCE\0`
-header before an SPRX is installed.
-Firmware is copied without format checks because the PS3 updater is
-authoritative for package validity. The agent creates the updater and `01`
-directories if needed, renames the completed file into place, and sets it to
-mode `0777`. The browser sends firmware to the Connector in sequential 16 MiB
-requests, and only after the complete PUP has been assembled does the Connector
-tell the cabinet to download it. The dashboard reports both transfer phases.
-This only stages `PS3UPDAT.PUP`; it does not start a system update or claim to
-know whether Sony's updater later installs it.
-
-- **Transport**: outbound only, so cabinets behind NAT need no forwarding.
-  Current agents use the Connector's normal verified HTTPS/WSS route. During
-  migration, `CONNECTOR_AGENT_PORT` defaults to `8080` and also starts the
-  restricted plain-HTTP `/api/agent/*` listener for older agents. Keep that
-  port on the arcade LAN. Set `CONNECTOR_AGENT_PORT=0` only after every remote
-  cabinet has upgraded, rebooted, and proven that it reconnects through
-  HTTPS; doing it earlier removes the rollback channel.
-- **Credential**: a dedicated `AGENT_TOKEN`, generated once into
-  `storage/agent_token`. Deliberately *not* the catalog/API token, which also
-  mints TaikOnline cards. It is protected in transit by WSS/HTTPS, while the
-  legacy HTTP migration port must remain private to the arcade LAN. The token
-  is stored on every cabinet's disk. The connector provisions it automatically —
-  when a cabinet reports a `network.agent_token` that differs, the value is
-  queued through the normal config channel, the plugin saves it, and the agent
-  picks it up on its next config reload. No operator step.
-- **Presence**: `agent_online` / `agent_state` on the cabinet record, available
-  even while the cabinet's own control socket is down. The connector logs one
-  line when an agent comes online.
-- **Console health**: temperatures ride on each 20-second WSS status frame (or
-  legacy poll) from lv2's sensor syscalls, and roughly every two minutes the agent relays
-  webMAN's own `/cpursx.ps3` page verbatim to `/api/agent/health`. The
-  connector strips the markup and reads fan speed, free memory, HDD space, RSX
-  clocks, firmware and the lifetime counters off it — several of those sit
-  behind syscalls lv2 gates, which webMAN unlocks and the agent will not.
-  Poll readings win where both have a value. Held in memory only: a reading is
-  worthless once it is stale. Every field is optional, and the stripped page is
-  kept so the panel can show whatever the parser did not recognise.
-- **ProDG/TTY tunnel**: the Console panel has an explicit debug switch for DEX
-  cabinets connected over WSS. While enabled, Connector listens on its host's
-  `127.0.0.1:1000` and carries one ProDG/DECI3 TCP stream as binary WebSocket
-  frames to the console's own port 1000. Docker publishes that port on
-  loopback only. For a remote Connector, first run
-  `ssh -N -L 1000:127.0.0.1:1000 user@connector-host`, then point Target
-  Manager at `127.0.0.1`. The listener is closed by default and is separate
-  from the Connector control panel's network exposure.
-- **Screenshots**: one button, route chosen server-side. The plugin captures a
-  running game (webMAN refuses to while a game plays); the agent captures the
-  XMB (the plugin is dead then). Agent capture needs a webMAN built with
-  `XMB_SCREENSHOT` — `[Full]` has it, `[Rebug-PS3MAPI]` and `[lite]` do not.
-  The button itself is not part of the console-control panel: it is read-only,
-  and on a cabinet with no agent the plugin still serves it.
-
-  **Under RPCS3 captures are black.** The plugin reads the RSX local memory the
-  game scans out, which on real hardware is the displayed frame; RPCS3 renders
-  on the host GPU and only writes it back to guest memory when
-  *Configuration → GPU → Write Color Buffers* is enabled. Not a fault on
-  hardware, which is the case that matters.
-
-[zucchini-webman-agent]: https://github.com/LucaSilva-r/zucchini-webman-agent
+**Under RPCS3 captures are black.** The plugin reads the RSX local memory the
+game scans out, which on real hardware is the displayed frame; RPCS3 renders
+on the host GPU and only writes it back to guest memory when
+*Configuration → GPU → Write Color Buffers* is enabled. Not a fault on
+hardware, which is the case that matters.
 
 ### Reported build and custom-song support
 
@@ -292,13 +183,16 @@ difficulty and common difficulty names. The displayed Taiko level is
 
 Set `CONNECTOR_API_TOKEN` to require `Authorization: Bearer <token>` from
 cabinet clients. The browser-facing song library and selection tools are
-available to anyone who can reach the connector. Privileged actions (remote
-control, cabinet configuration, Zucchini updates, and forgetting a cabinet)
-require `CONNECTOR_MANAGEMENT_PIN`. The unlock is stored in an HttpOnly,
-SameSite cookie for eight hours; change the lifetime with
-`CONNECTOR_MANAGEMENT_SESSION_SECONDS`. For compatibility, the API token is
-also accepted as the management PIN when no dedicated PIN is configured.
-Repeated wrong PIN attempts are rate-limited per client.
+available to anyone who can reach the connector.
+
+`CONNECTOR_MANAGEMENT_PIN` is optional and unset by default: with no PIN
+configured there is no gate, and every control — remote control, cabinet
+configuration, Zucchini updates, forgetting a cabinet — is simply available to
+anyone who can reach the connector. That is the right default for a connector
+on an arcade's own LAN. Set the PIN to put those actions behind it: the unlock
+is then stored in an HttpOnly, SameSite cookie for eight hours (change the
+lifetime with `CONNECTOR_MANAGEMENT_SESSION_SECONDS`), and repeated wrong
+attempts are rate-limited per client.
 
 Cabinets keep one authenticated WebSocket open for remote input and management
 traffic. Song selections and configuration snapshots are pushed over that

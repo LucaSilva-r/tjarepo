@@ -159,35 +159,22 @@ class ControlHeartbeatTests(unittest.TestCase):
         self.assertEqual(cab["have"], ["tja_x1", "tja_x2"])
         self.assertEqual(cab["package_states"]["tja_x1"]["state"], "installed")
 
-    def test_bad_optional_drum_frame_does_not_close_control(self) -> None:
-        malformed = f"I2\nid={CABINET_ID}\ndev=0\ninput=unknown\n"
-        socket = run([HEARTBEAT, malformed, TELEMETRY])
-        self.assertIsNone(socket.closed)
-        self.assertEqual(cabinets.load(CABINET_ID)["operation_phase"], "downloading")
+    def test_legacy_drum_frames_are_ignored_without_closing_control(self) -> None:
+        """ITAIKO support is gone, but field cabinets still send `I2`.
 
-    def test_untrusted_optional_drum_frames_do_not_close_control(self) -> None:
+        Malformed, misaddressed and oversized ones alike must be dropped on the
+        floor: none of them may tear down remote control for the cabinet.
+        """
+        malformed = f"I2\nid={CABINET_ID}\ndev=0\ninput=unknown\n"
         wrong_id = "I2\nid=somewhere-else\ndev=0\ninput=ready\n"
         oversized = (
             f"I2\nid={CABINET_ID}\ndev=0\ninput=ready\nvalues="
             + "0:1 " * 1200
             + "\n"
         )
-        socket = run([HEARTBEAT, wrong_id, oversized, TELEMETRY])
+        socket = run([HEARTBEAT, malformed, wrong_id, oversized, TELEMETRY])
         self.assertIsNone(socket.closed)
         self.assertEqual(cabinets.load(CABINET_ID)["operation_phase"], "downloading")
-
-    def test_transport_disconnect_keeps_last_known_drum(self) -> None:
-        drum = (
-            "I2\n"
-            f"id={CABINET_ID}\ndev=0\nrequest=\ninput=ready\n"
-            "settings_state=idle\nversion=1.17.0\nedition=iTAIKO\n"
-            "mode=KEYBOARD_P1\nvalues=0:80\ncode=snapshot\nerror=\n"
-        )
-        hub = ControlHub()
-        asyncio.run(hub.cabinet(StubSocket([HEARTBEAT, drum]), CABINET_ID))
-        decorated = hub.decorate(cabinets.load(CABINET_ID))
-        self.assertFalse(decorated["control_online"])
-        self.assertEqual(decorated["itaiko"][0]["mode"], "KEYBOARD_P1")
 
     def test_truncated_inventory_is_rejected(self) -> None:
         """A `have` list shorter than its own have_count must not be trusted."""

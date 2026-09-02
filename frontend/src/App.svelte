@@ -126,7 +126,7 @@
         </div>
         <Button variant="ghost" size="icon" aria-label="Refresh cabinets" onclick={() => refreshCabinets(false)}><RefreshCwIcon class={refreshing ? "animate-spin" : ""} /></Button>
       {/if}
-      {#if management.unlocked}
+      {#if management.configured && management.unlocked}
         <Button variant="ghost" size="icon" aria-label="Lock management controls" title="Lock management controls" onclick={lock}><LockKeyholeIcon /></Button>
       {/if}
       <Button variant="ghost" size="icon" aria-label="Toggle color theme" onclick={() => { dark = !dark; applyTheme(); }}>

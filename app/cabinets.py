@@ -56,21 +56,8 @@ _DEFAULT = {
     # cabinet. Reported by the plugin, not inferred from the build name: it is
     # the plugin that knows whether custom songs will actually show up.
     "song_inject": False,
-    # taiko_config.cfg schema version the cabinet reports. The webMAN agent
-    # needs keys that only exist from v22, and a cabinet below that cannot be
-    # provisioned at all — worth showing rather than leaving the agent to idle
-    # silently forever.
+    # taiko_config.cfg schema version the cabinet reports.
     "config_version": 0,
-    # Sticky: set the first time a webMAN agent polls for this cabinet. The
-    # console-control UI keys off it, so a cabinet that has never had an agent
-    # (an RPCS3 instance, say) is not shown buttons that cannot work — and one
-    # that has keeps them while the agent is merely offline.
-    "agent_ever": False,
-    # Reported by the VSH agent from direct children of /dev_hdd0/game only.
-    "installed_games": [],
-    "games_updated_at": 0,
-    "autoboot_dir": "",
-    "autoboot_delay": 15,
     "last_seen": 0,
     "have": [],
     "reported_cfg": "",
@@ -177,41 +164,6 @@ def set_selection(cabinet_id: str, song_ids: list[str]) -> dict | None:
             cab["selection"] = selection
             cab["queued_selection"] = None
             cab["selection_seq"] += 1
-        _save(cab)
-        return cab
-
-
-def mark_agent_seen(cabinet_id: str) -> None:
-    """Record that a webMAN agent exists for this cabinet, once.
-
-    Called from the agent poll, which repeats every ~25 s, so it writes only on
-    the transition. A cabinet the connector has never heard of is skipped: the
-    record appears when the plugin first heartbeats.
-    """
-    with _lock:
-        cab = load(cabinet_id)
-        if cab is None or cab["agent_ever"]:
-            return
-        cab["agent_ever"] = True
-        _save(cab)
-
-
-def set_installed_games(
-    cabinet_id: str,
-    games: list[dict[str, object]],
-    autoboot_dir: str,
-    autoboot_delay: int,
-) -> dict | None:
-    """Replace the last complete installed-HDD inventory from the VSH agent."""
-    with _lock:
-        cab = load(cabinet_id)
-        if cab is None:
-            return None
-        cab["agent_ever"] = True
-        cab["installed_games"] = copy.deepcopy(games)
-        cab["games_updated_at"] = int(time.time())
-        cab["autoboot_dir"] = autoboot_dir
-        cab["autoboot_delay"] = max(0, min(600, int(autoboot_delay)))
         _save(cab)
         return cab
 
@@ -515,15 +467,6 @@ def handle_frame(body: str, inventory: bool) -> str:
                 cab["config_version"] = int(reported.get("meta.config_version", 0))
             except ValueError:
                 pass
-            # Provision the webMAN agent's credential without operator work.
-            # The agent runs outside the plugin and cannot see the token baked
-            # into zucchini.sprx, and that token must not be reused here
-            # anyway, so the connector pushes its own through the config
-            # channel the cabinet already applies and saves.
-            if "network.agent_token" in reported and (
-                reported["network.agent_token"] != settings.agent_token
-            ):
-                cab["config_pending"]["network.agent_token"] = settings.agent_token
         try:
             cab["acked_seq"] = max(cab["acked_seq"], int(fields.get("seq", "0")))
         except ValueError:

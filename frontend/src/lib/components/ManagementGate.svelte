@@ -18,13 +18,9 @@
       <LockKeyholeIcon class="size-6 text-muted-foreground" />
       <h3 class="text-sm font-semibold">Management access required</h3>
       <p class="max-w-sm text-xs text-muted-foreground">
-        {management.configured
-          ? "Unlock with the connector management PIN to use these controls."
-          : "Set CONNECTOR_MANAGEMENT_PIN on the connector first."}
+        Unlock with the connector management PIN to use these controls.
       </p>
-      {#if management.configured}
-        <Button size="sm" class="mt-1" onclick={() => ensureManagement()}>Unlock</Button>
-      {/if}
+      <Button size="sm" class="mt-1" onclick={() => ensureManagement()}>Unlock</Button>
     </div>
   </div>
 {/if}

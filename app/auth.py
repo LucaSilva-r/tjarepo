@@ -1,8 +1,12 @@
-"""Management-PIN authentication for privileged browser operations.
+"""Optional management-PIN authentication for privileged browser operations.
 
 Cabinets continue to authenticate with CONNECTOR_API_TOKEN. Browser sessions
 use a signed, HttpOnly cookie so the PIN is never stored in localStorage or
 placed in a WebSocket URL.
+
+The PIN is opt-in: with CONNECTOR_MANAGEMENT_PIN unset there is no gate at
+all and every management route and socket is open, which is the right default
+for a connector on an arcade's own LAN. Setting it turns the gate on.
 """
 
 from __future__ import annotations
@@ -96,13 +100,11 @@ def _bearer_valid(authorization: str | None) -> bool:
 def require_management(
     request: Request, authorization: str | None = Header(default=None)
 ) -> None:
+    # No PIN configured means no gate: every management route is open.
+    if not configured():
+        return
     if cookie_valid(request.cookies.get(COOKIE_NAME)) or _bearer_valid(authorization):
         return
-    if not configured():
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Management PIN is not configured",
-        )
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Management PIN required",
@@ -110,4 +112,4 @@ def require_management(
 
 
 def websocket_authorized(websocket: WebSocket) -> bool:
-    return cookie_valid(websocket.cookies.get(COOKIE_NAME))
+    return not configured() or cookie_valid(websocket.cookies.get(COOKIE_NAME))

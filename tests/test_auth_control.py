@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 import unittest
+from types import SimpleNamespace
 
 from app import auth
 from app.config import settings
@@ -33,6 +34,32 @@ class ManagementAuthTests(unittest.TestCase):
     def test_pin_comparison(self) -> None:
         self.assertTrue(auth.pin_matches("2468"))
         self.assertFalse(auth.pin_matches("2469"))
+
+
+class UnconfiguredManagementTests(unittest.TestCase):
+    """With no PIN set there is no gate at all: every management route and
+    socket is open. This is the default an arcade LAN runs on."""
+
+    def setUp(self) -> None:
+        self.old_pin = settings.management_pin
+        settings.management_pin = ""
+
+    def tearDown(self) -> None:
+        settings.management_pin = self.old_pin
+
+    def test_require_management_allows_an_unauthenticated_request(self) -> None:
+        request = SimpleNamespace(cookies={})
+        self.assertIsNone(auth.require_management(request, None))
+
+    def test_websockets_are_authorized_without_a_cookie(self) -> None:
+        self.assertTrue(auth.websocket_authorized(SimpleNamespace(cookies={})))
+
+    def test_no_cookie_is_ever_treated_as_valid(self) -> None:
+        # The gate is off, but a signature check must not start passing: a PIN
+        # configured later would otherwise trust cookies minted while it was
+        # unset.
+        self.assertFalse(auth.cookie_valid("anything"))
+        self.assertFalse(auth.pin_matches(""))
 
 
 class ControlProtocolTests(unittest.TestCase):
