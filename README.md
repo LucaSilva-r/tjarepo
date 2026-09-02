@@ -1,54 +1,285 @@
 # Zucchini Connector
 
-Management server for TaikoZucchini arcade cabinets, grown out of the tjarepo
-conversion service. Two jobs:
+Zucchini Connector is the server that puts **custom songs on Taiko no Tatsujin
+PS3 arcade cabinets** running the `zucchini.sprx` plugin, and lets you manage
+those cabinets from a browser.
 
-1. **Song catalog + conversion** — browse TJA and osu! beatmap
-   repositories and convert requested songs into Taiko PS3 custom-song assets.
-2. **Remote cabinet management** — cabinets running zucchini.sprx hold a
-   WebSocket open to the connector; operators use the web UI at `/ui` to
-   rename cabinets, pick each
-   cabinet's song selection, and queue config changes (including chassisinfo
-   operator flags) without opening the cab or attaching a controller.
+You drop songs in (osu! `.osz` files or TJA packages), the connector converts
+them into the format the game actually reads, and you tick the ones each
+cabinet should have. The cabinet downloads and installs them by itself, while
+it is running, without anyone opening the cab.
 
-The service keeps its TJA and OSZ sources read-only and writes generated
-packages into `storage/SONGS/CONVERTED`. Durable scan, conversion-job, package,
-and cabinet-package metadata lives in `storage/connector.db`; the existing
-`storage/cabinets/<cabinet_id>.json` files remain the rolling-compatible
-cabinet control state.
+**What you can do with it**
 
-## Run
+- **Add custom songs** — upload `.osz` or TJA packages from the browser, or
+  copy them into folders on disk. Conversion to PS3 assets is automatic.
+- **Pick a song list per cabinet** — each cabinet gets its own selection.
+  Save it and the cabinet fetches, verifies, and swaps in the new package on
+  its own; the old one keeps playing until the new one is proven good.
+- **Remote control** — a virtual drum/panel for the cabinet, screenshots of
+  the running game, and a "close game" button.
+- **Change cabinet settings** — free play and other operator flags, plus raw
+  `taiko_config.cfg` keys, applied and saved remotely.
+- **Update the plugin** — upload a new `zucchini.sprx`, push it to a cabinet,
+  or roll one back to an older build.
 
-Quick start on any machine (creates a venv, installs deps, self-signed TLS):
+Cabinets connect *out* to the connector, so nothing needs to be forwarded to
+the PS3 and it works behind any NAT or firewall.
+
+---
+
+## 1. What you need
+
+- **Docker** (recommended), or **Python 3.10+** to run it directly.
+- For song conversion:
+  - `ffmpeg`
+  - **`ps3_at3tool.exe`** — Sony's ATRAC3 encoder. Not distributable, so you
+    must supply it yourself. Put it at `storage/ps3_at3tool.exe`.
+  - `wine`, on Linux/macOS only (Docker image includes it; on Windows the tool
+    runs natively).
+
+The UI and cabinet management work without the conversion tools — you just
+cannot convert new songs until `ps3_at3tool.exe` is in place.
+
+## 2. Install and run
+
+### Docker (recommended)
+
+```sh
+git clone https://github.com/LucaSilva-r/Zucchini-Connector.git
+cd Zucchini-Connector
+mkdir -p storage
+cp /path/to/ps3_at3tool.exe storage/
+docker compose up -d --build
+```
+
+### Without Docker
 
 ```sh
 ./run.sh        # Linux / macOS
 .\run.ps1       # Windows (PowerShell)
 ```
 
-For a permanent install, Docker:
+These create a virtualenv, install dependencies, generate a self-signed TLS
+certificate, and start the server. They also check whether the host firewall
+allows the port and offer to open it (UFW/firewalld on Linux, Windows Defender
+Firewall on Windows), always asking first. `CONNECTOR_FIREWALL=0` skips the
+check.
 
-```sh
-docker compose up --build
+### Open the UI
+
+<https://localhost:8443/ui>
+
+**HTTPS, not HTTP** — the game requires TLS, so the connector serves HTTPS
+only. The certificate is self-signed on first start, so your browser will warn
+about it; accept the exception. If the connector runs on another machine, use
+that machine's address (`https://192.168.1.50:8443/ui`), not `localhost`.
+
+No login by default. See [Security](#security) to put the management controls
+behind a PIN.
+
+### Point a cabinet at it
+
+On the cabinet, set the connector's URL and (if you set one) the API token in
+the zucchini plugin's configuration. On its next launch the cabinet opens a
+WebSocket to the connector and appears in the **Cabinets** list by itself —
+there is nothing to register here. Give it a name from its dashboard.
+
+## 3. Adding custom songs
+
+### The easy way: upload from the browser
+
+1. Open the UI and click **Song library** in the header.
+2. In the **Add songs** panel, pick a tab:
+   - **osu! package (.osz)** — select one `.osz` file.
+   - **TJA package** — select the `.tja` plus its audio file, and optionally a
+     cover image (multi-select in the file picker).
+3. Choose a **category** — this is the genre folder the song appears under in
+   the game's song select: Pop, Anime, Vocaloid, Children and Folk, Variety,
+   Classical, Game Music, Namco Original.
+4. Upload. The song is indexed and queued for conversion; the library list
+   shows its state, and you can retry or force a reconvert from there.
+
+### The bulk way: copy files in
+
+Everything lives under `./storage`:
+
+```text
+storage/SONGS/TJA/<Category>/<Song folder>/    TJA packages
+storage/SONGS/OSU/<Category>/<song>.osz        osu! archives
+storage/SONGS/CONVERTED/                       generated PS3 packages
 ```
 
-Everything lives under `./storage`: song sources in `storage/SONGS/TJA` and
-`storage/SONGS/OSU`, generated packages in `storage/SONGS/CONVERTED`, cabinet
-state, TLS certificates, and `storage/ps3_at3tool.exe` (needed for song
-conversion, plus `ffmpeg`, and `wine` on non-Windows hosts).
+Drop songs into a category folder (for example
+`storage/SONGS/OSU/Anime/mysong.osz`) and the connector picks them up — a
+watchdog rescans on a timer, or hit refresh in the library view. The eight
+category folders are created for you on first start. Both source types merge
+into the same category, so a category can hold TJA and osu! songs together.
 
-Web UI: `https://localhost:8443/ui` (enter the API token once; it is kept in
-localStorage).
+**About osu! files:** only native osu!taiko charts (`Mode: 1`) are indexed.
+Each `.osz` becomes one song with up to five courses. Easy, Normal, Hard, and
+Oni are always filled — the closest available chart is reused for any that are
+missing — and Ura is optional. Courses are matched by their calculated
+osu!taiko difficulty and by common difficulty names. The Taiko level shown
+in-game is `round(osu!taiko stars × 1.5)`, clamped to 1–10.
 
-The local run scripts check the host firewall before starting. On Windows they
-can add a Private/Domain Windows Defender Firewall rule; on Linux they can add
-the port to an active UFW or firewalld configuration. Both ask before changing
-firewall rules. Set `CONNECTOR_FIREWALL=0` to skip the check (for example, in
-an unattended launch environment).
+### Getting them onto a cabinet
 
-The UI is a Svelte 5/Vite application built from `frontend/` with
-shadcn-svelte components checked into `frontend/src/lib/components/ui/`.
-`docker compose build` builds it automatically. For local frontend work:
+1. **Cabinets** → pick your cabinet → **Library** tab.
+2. Tick the songs you want, in whatever order you want them, and save.
+
+From here it is hands-off. The connector converts anything not converted yet,
+the cabinet downloads assets into a staging area *while the game is running*,
+checks every file against the manifest's size and SHA-1, and only the brief
+directory swap waits for attract mode. If anything fails, the cabinet keeps
+playing the package it already had. Interrupted downloads resume, interrupted
+swaps roll back, and the dashboard shows the phase, byte progress, and
+transfer speed as it goes.
+
+Edits you make while a job is running are kept as the *next* desired list, so
+you never have to wait for one to finish before changing your mind. Changes
+saved while a cabinet is offline are delivered when it reconnects.
+
+**Custom songs need a supported game build.** The dashboard reports the build
+code (`game=ST71`), the full build id, and `song_inject` — the plugin's answer
+to whether it resolved this build's song-select injection sites. Without it
+songs still download and install but never show up in song select, so the
+dashboard and the song picker tell you up front instead of letting you find
+out at the cabinet.
+
+## 4. The cabinet dashboard
+
+Select a cabinet from the list on the left. Four tabs:
+
+- **Library** — the per-cabinet song selection described above.
+- **Control** — a virtual panel that drives the cabinet (keyboard-mappable),
+  a **Screenshot** button, and **Close game**. Closing drops the cabinet to
+  XMB, where the drum still works as a controller, so you can relaunch from
+  the same remote controls. This is also how a newly pushed plugin build takes
+  effect: a cabinet never restarts itself.
+- **Config** — operator flags read out of the cabinet's reported chassis
+  section (free play and friends), plus a raw `section.key = value` box for
+  anything else in `taiko_config.cfg`. Keys are validated to exist; **values
+  are not**, so a wrong type here can break the cabinet's configuration and
+  force you to fix or delete `taiko_config.cfg` by hand on the machine.
+  Network keys apply live; feature and patch keys at the next boot.
+- **Update** — upload a signed `zucchini.sprx` with a version and change note,
+  push it, or roll back to a stored build. A HEN/GEX signing-flavor mismatch
+  is rejected. The cabinet streams the file in resumable chunks, verifies its
+  SHA-1, and swaps the plugin atomically, keeping the previous build until the
+  swap succeeds. The acknowledgement is the SHA-1 of what is actually on disk,
+  so a build installed by hand reports itself correctly too.
+
+Also on the dashboard: **Force resync** (ask the cabinet for a fresh snapshot)
+and **Forget cabinet** (drop its state here).
+
+### Screenshots
+
+**Screenshot** asks the plugin to capture the running game and upload it over
+the cabinet's own TLS socket. The plugin lives and dies with the game, so a
+capture needs a title actually running; the last capture stays viewable
+afterwards.
+
+**Under RPCS3, captures come out black.** The plugin reads the RSX local
+memory the game scans out, which on real hardware is the displayed frame.
+RPCS3 renders on the host GPU and only writes it back to guest memory when
+*Configuration → GPU → Write Color Buffers* is on. Not a fault on hardware,
+which is the case that matters.
+
+## 5. Configuration
+
+All settings are `CONNECTOR_*` environment variables. With Docker, put them in
+a `.env` file next to `compose.yaml`.
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `CONNECTOR_HTTPS_PORT` | `8443` | Host port for the UI and API. |
+| `CONNECTOR_API_TOKEN` | *(unset)* | Require `Authorization: Bearer <token>` from cabinet clients. |
+| `CONNECTOR_MANAGEMENT_PIN` | *(unset)* | Gate the management controls behind a PIN. |
+| `CONNECTOR_MANAGEMENT_SESSION_SECONDS` | `28800` | How long an unlock lasts. |
+| `CONNECTOR_TLS_ENABLED` | `1` | Set `0` only behind a reverse proxy that terminates TLS. **The game requires TLS.** |
+| `CONNECTOR_TLS_CN` | `connector.local` | CN for the generated self-signed certificate. |
+| `CONNECTOR_CONVERSION_WORKERS` | `4` | Songs converted in parallel. |
+| `CONNECTOR_AT3_BITRATE_KBPS` | `256` | Converted audio bitrate. |
+| `CONNECTOR_CONVERSION_TIMEOUT_SECONDS` | `900` | Kill a stuck converter subprocess. |
+| `CONNECTOR_LIBRARY_FULL_RESCAN_SECONDS` | `300` | Watchdog rescan of the song folders. |
+| `CONNECTOR_PACKAGE_RECIPE_VERSION` | `2` | Bump to invalidate every generated package. |
+| `CONNECTOR_DATABASE_PATH` | `storage/connector.db` | Move the database. |
+| `CONNECTOR_FIREWALL` | `1` | `0` skips the firewall check in `run.sh` / `run.ps1`. |
+
+Paths (`CONNECTOR_TJA_ROOT`, `CONNECTOR_OSU_ROOT`, `CONNECTOR_CONVERT_ROOT`,
+`CONNECTOR_CABINETS_ROOT`, `CONNECTOR_UPDATES_ROOT`, `CONNECTOR_FFMPEG_PATH`,
+`CONNECTOR_WINE_PATH`, `CONNECTOR_PS3_AT3TOOL_PATH`) all default under
+`./storage` and rarely need changing.
+
+The compose file mounts the whole `./storage` directory, which holds the song
+sources, the conversion cache, cabinet state, uploaded plugin builds, the TLS
+certificates, `connector.db`, and `ps3_at3tool.exe`.
+
+### Security
+
+Connector is built for an arcade's own LAN and defaults to open.
+
+- **`CONNECTOR_API_TOKEN`** gates the cabinet-facing API. One shared bearer
+  token; there is no per-cabinet auth.
+- **`CONNECTOR_MANAGEMENT_PIN`** is unset by default, and with no PIN there is
+  no gate: remote control, configuration, plugin updates, and forgetting a
+  cabinet are simply available to anyone who can reach the connector. Set it
+  and those actions go behind the PIN — the unlock is stored in an HttpOnly,
+  SameSite cookie for eight hours, and repeated wrong attempts are rate-limited
+  per client.
+- The browser-facing song library and per-cabinet selection are open either
+  way.
+
+Do not expose the connector to the internet.
+
+## 6. How it works
+
+The cabinet is a pure client — no listening socket on the PS3. It opens one
+WebSocket to `/api/connector/cabinet/control` and keeps it open, reconnecting
+with capped backoff. Liveness is socket presence; there is no HTTP polling.
+
+Frames going up:
+
+- **`H\n`** — the full snapshot: identity (`cabinet_id` generated on first
+  boot, operator-set name, game variant, dongle serial), the cached-song list,
+  and the raw `taiko_config.cfg`. Event-driven, never periodic: on connect,
+  after a song job changes the library, after a config is applied, and on
+  request. It is ~100 KiB, and the cabinet builds it on the same thread that
+  services remote input, so sending it on a timer visibly stalls gameplay.
+- **`T\n`** — compact telemetry (active song, byte progress, transfer speed),
+  on change and at least every 10 s.
+
+Frames going down:
+
+- **`M\n`** — the command snapshot, pushed whenever queued operator state
+  changes: config keys, the desired song sequence, and plugin updates.
+- **`R\n`** — a request for a fresh `H\n`, when the connector needs a snapshot
+  this process never saw.
+
+Conversion manifests and asset bytes ride plain HTTP; only control traffic
+uses the socket. Dashboard pages subscribe to a separate read-only events
+socket, so progress appears immediately.
+
+At boot, `chassisinfo.xml` synthesis blocks until the first `M\n` arrives, so
+flags queued overnight apply as the cabinet powers on. That wait is bounded at
+8 s — if the connector is unreachable, the flags apply on the following boot.
+
+Package identity is content-addressed: the source-content revision combined
+with `CONNECTOR_PACKAGE_RECIPE_VERSION`, the manifest schema, chart
+endianness, and audio settings. Existing packages whose asset hashes still
+match a new manifest are adopted without re-downloading. Conversion attempts
+and retry deadlines survive restarts in SQLite; scan, job, package, and
+cabinet-package metadata live in `storage/connector.db`, while
+`storage/cabinets/<cabinet_id>.json` holds rolling-compatible cabinet state.
+
+The `tja2fumen` converter is vendored in `app/tja2fumen`.
+
+## 7. Development
+
+The UI is a Svelte 5 / Vite app in `frontend/`, with shadcn-svelte components
+checked into `frontend/src/lib/components/ui/`. `docker compose build` builds
+it automatically.
 
 ```sh
 cd frontend
@@ -56,173 +287,14 @@ npm install
 npm run dev
 ```
 
-Vite proxies `/api` to `https://localhost:8443` and production builds are
-written to `app/static/` for FastAPI to serve at `/ui/`.
+Vite proxies `/api` to `https://localhost:8443`; production builds are written
+to `app/static/` and served by FastAPI at `/ui/`.
 
-API base:
+Tests:
 
-```text
-https://localhost:8443/api/connector
+```sh
+python -m pytest
 ```
 
-Configuration comes from `CONNECTOR_*` environment variables.
-
-The compose file mounts:
-
-- TJA source library from `./storage/SONGS/TJA`
-- osu! beatmap archives from `./storage/SONGS/OSU`
-- conversion cache at `./storage/SONGS/CONVERTED`
-- cabinet management state at `./storage/cabinets`
-- uploaded Zucchini version history at `./storage/updates`
-- local TLS certificates at `./storage/certificates`
-- Sony `ps3_at3tool.exe` from `./storage/ps3_at3tool.exe`
-
-The `tja2fumen` converter is vendored in `app/tja2fumen`.
-
-## Cabinet management (cabinet-initiated socket)
-
-The cabinet is a pure client — no listening socket on the PS3, so it works
-behind any NAT/firewall. It opens one WebSocket to
-`/api/connector/cabinet/control` and keeps it open, reconnecting with capped
-backoff if it drops. Two frame types go up it:
-
-- `H\n` — the full snapshot: identity (`cabinet_id` auto-generated on first
-  boot, operator-set `cabinet_name`, game variant, dongle serial), the
-  cached-song list, and the raw `taiko_config.cfg`. Event-driven, never
-  periodic: sent on connect, after a song job changes the library, after a
-  config is applied, and on request. It is ~100 KiB and the cabinet builds and
-  sends it on the same thread that services remote input, so sending it on a
-  timer visibly stalls gameplay input.
-- `T\n` — compact operation telemetry, sent on change and at least every 10 s.
-
-The connector pushes `M\n` command snapshots down the same socket whenever the
-operator's queued state changes, and `R\n` to request a fresh `H\n` when it
-needs one (an operator opening a dashboard against state this process never
-saw). `M\n` carries:
-
-- **Config changes** (`section.key = value`, e.g. `chassis.force_freeplay`)
-  are applied through the same validation the config file parser uses, then
-  saved. Network keys apply live; features/patches at next boot.
-- **Song selection**: once an operator saves a selection the cabinet is
-  *managed*. A separate worker converts and downloads into an isolated staging
-  area during any game state; gameplay no longer has to sit in attract for
-  network work to progress. Every asset is checked against the package
-  manifest's size and SHA-1. Only the short directory swap/reload waits for
-  attract and service mode. The previous working package remains playable if
-  conversion, transfer, verification, or activation fails. Interrupted
-  transfers resume, interrupted swaps recover from their rollback directory,
-  and telemetry frames continue reporting phase and song-count progress.
-  Operator edits made while a job runs are retained as the next desired
-  sequence, separately from the sequence that is actually active.
-- **Zucchini updates**: an operator can upload any signed `zucchini.sprx` with
-  a version and change note, or select an earlier stored build to roll back a
-  cabinet. The Connector rejects a HEN/GEX signing-flavor mismatch and stores
-  artifacts by SHA-1. The cabinet streams the selected file in resumable
-  chunks, verifies its SHA-1, and atomically swaps the runtime plugin, keeping
-  the previous build until the swap succeeds. The running plugin is already
-  mapped in memory, so the swap is safe in any game state and the new build
-  takes effect at the cabinet's next launch (which also re-patches its EBOOT).
-  The acknowledgement is the SHA-1 of the plugin actually on disk, so a build
-  installed by hand reports itself correctly too. A cabinet never restarts
-  itself: the **Close game** button on the Control tab does it on request,
-  behind a confirmation, once an operator is watching. The game exits to XMB,
-  where the drum still works as a controller, so the same remote controls
-  relaunch it — and the relaunch is what applies the new build.
-
-### Screenshots
-
-The Control tab's **Screenshot** button asks the plugin to capture the running
-game and upload it over the cabinet's own TLS socket. The plugin dies with the
-game, so a capture needs a title actually running; the last capture stays
-available afterwards.
-
-**Under RPCS3 captures are black.** The plugin reads the RSX local memory the
-game scans out, which on real hardware is the displayed frame; RPCS3 renders
-on the host GPU and only writes it back to guest memory when
-*Configuration → GPU → Write Color Buffers* is enabled. Not a fault on
-hardware, which is the case that matters.
-
-### Reported build and custom-song support
-
-The cabinet reports its build code (`game=ST71`), the full build id the game
-prints on its own boot-check screen (`build=ST7100-1-…`), and `song_inject`,
-which is the plugin's own answer to "did the patcher resolve this build's
-song-select injection sites". Custom songs are still downloaded and installed
-on a build without it, they just never appear in song select, so the dashboard
-and the song picker say so rather than letting an operator find out later.
-Build names are keyed on the series part of the code (`ST7` = White) because
-one game ships under several variant digits.
-
-Changes queued while a cabinet is offline persist and are delivered when it
-reconnects. Cabinet liveness is socket presence — there is no HTTP polling and
-no poll endpoint.
-
-At boot, chassisinfo.xml synthesis blocks until the first command snapshot
-arrives on the socket, so operator flags queued overnight apply as the cabinet
-powers on. That wait is bounded (8 s); when the connector is unreachable or the
-network comes up after the deadline, the flags apply on the following boot
-instead.
-
-**Trust model:** one shared bearer token gates everything (catalog and
-management). Run the connector on the arcade's private LAN; there is no
-per-cabinet auth.
-
-## osu!taiko archives
-
-Place each `.osz` file directly in a category folder such as
-`storage/SONGS/OSU/Anime`. TJA packages use the matching folder under
-`storage/SONGS/TJA`; both source types are merged into the same plain-name
-category. The eight standard category folders are created automatically.
-
-Only native osu!taiko charts (`Mode: 1`) are indexed. Each OSZ remains one song
-with at most five selected courses. Easy, Normal, Hard, and Oni are always
-present; the closest available chart is reused for missing required courses.
-Ura is optional. Charts are matched using their calculated offline osu!taiko
-difficulty and common difficulty names. The displayed Taiko level is
-`round(osu!taiko stars * 1.5)`, clamped to 1–10.
-
-Set `CONNECTOR_API_TOKEN` to require `Authorization: Bearer <token>` from
-cabinet clients. The browser-facing song library and selection tools are
-available to anyone who can reach the connector.
-
-`CONNECTOR_MANAGEMENT_PIN` is optional and unset by default: with no PIN
-configured there is no gate, and every control — remote control, cabinet
-configuration, Zucchini updates, forgetting a cabinet — is simply available to
-anyone who can reach the connector. That is the right default for a connector
-on an arcade's own LAN. Set the PIN to put those actions behind it: the unlock
-is then stored in an HttpOnly, SameSite cookie for eight hours (change the
-lifetime with `CONNECTOR_MANAGEMENT_SESSION_SECONDS`), and repeated wrong
-attempts are rate-limited per client.
-
-Cabinets keep one authenticated WebSocket open for remote input and management
-traffic. Song selections and configuration snapshots are pushed over that
-channel, while conversion manifests and asset bytes continue to use HTTP.
-Compact operation telemetry includes the active song, asset byte progress, and
-measured transfer speed. Dashboard pages subscribe to a separate read-only
-events socket, so progress updates appear immediately. There is no recurring
-HTTP poll; inventory and configuration snapshots ride the same socket as `H\n`
-heartbeats.
-
-Batch conversion uses a bounded worker pool so several queued songs can be
-prepared in parallel while clients download assets sequentially. Set
-`CONNECTOR_CONVERSION_WORKERS` to control concurrency (default: `4` in Docker,
-or up to `4` based on detected CPUs outside Docker).
-
-Package identity is content-addressed: the source-content revision is combined
-with `CONNECTOR_PACKAGE_RECIPE_VERSION`, manifest schema, chart endianness, and
-audio settings. Bump `CONNECTOR_PACKAGE_RECIPE_VERSION` whenever converter
-behavior can change generated bytes. Existing packages whose asset hashes still
-match a new manifest are adopted without downloading them again.
-
-Conversion attempts and retry deadlines survive connector restarts in SQLite.
-Set `CONNECTOR_DATABASE_PATH` to move the database,
-`CONNECTOR_CONVERSION_TIMEOUT_SECONDS` to bound a converter subprocess
-(default 900), and `CONNECTOR_LIBRARY_FULL_RESCAN_SECONDS` to control the
-watchdog safety scan (default 300).
-
-The FastAPI app serves HTTPS directly on `CONNECTOR_HTTPS_PORT` (`8443` by
-default), so it does not conflict with TaikOnline's local `443`. The container
-generates a self-signed certificate on first start and stores it under
-`storage/certificates/local`.
-
-Set `CONNECTOR_TLS_ENABLED=0` to run the same container as plain HTTP instead.
+The API base for cabinet clients is `https://<host>:8443/api/connector`; the
+browser UI uses `/api/ui`.
