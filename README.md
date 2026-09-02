@@ -32,14 +32,16 @@ the PS3 and it works behind any NAT or firewall.
 
 - **Docker** (recommended), or **Python 3.10+** to run it directly.
 - For song conversion:
-  - `ffmpeg`
-  - **`ps3_at3tool.exe`** — Sony's ATRAC3 encoder. Not distributable, so you
-    must supply it yourself. Put it at `storage/ps3_at3tool.exe`.
-  - `wine`, on Linux/macOS only (Docker image includes it; on Windows the tool
-    runs natively).
+  - `ffmpeg` — decodes the source audio to WAV. It cannot encode ATRAC3;
+    nothing outside Sony's own tooling can, so the next item is required.
+  - **`ps3_at3tool.exe`** — Sony's ATRAC3 encoder, which turns that WAV into
+    the `.at3` the game reads. **Included in this repo** at
+    `storage/ps3_at3tool.exe`, so there is nothing to hunt down.
+  - `wine`, on Linux/macOS only (the Docker image includes it; on Windows
+    at3tool runs natively).
 
-The UI and cabinet management work without the conversion tools — you just
-cannot convert new songs until `ps3_at3tool.exe` is in place.
+The UI and cabinet management work without `ffmpeg` and `wine` — you just
+cannot convert new songs until they are installed.
 
 ## 2. Install and run
 
@@ -48,8 +50,6 @@ cannot convert new songs until `ps3_at3tool.exe` is in place.
 ```sh
 git clone https://github.com/LucaSilva-r/Zucchini-Connector.git
 cd Zucchini-Connector
-mkdir -p storage
-cp /path/to/ps3_at3tool.exe storage/
 docker compose up -d --build
 ```
 
@@ -298,3 +298,13 @@ python -m pytest
 
 The API base for cabinet clients is `https://<host>:8443/api/connector`; the
 browser UI uses `/api/ui`.
+
+## Third-party binaries
+
+`storage/ps3_at3tool.exe` is Sony's ATRAC3 encoder, from the PS3 SDK. It is
+not ours and it is not covered by this repository's license. It is bundled
+because no free encoder for the format exists and the connector is useless
+without one — making every user hunt for the same file achieves nothing. If
+Sony asks for it to come down, it comes down.
+
+`app/tja2fumen` is a vendored copy of the tja2fumen converter.
